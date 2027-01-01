@@ -65,6 +65,8 @@ const unsigned long ntpSyncTimeout = 15000;
 
 unsigned long lastAPICheck = 0;
 const unsigned long apiCheckInterval = 3600000; // 1小时
+const unsigned long apiRetryInterval = 30000;     // 失败后30秒重试
+bool apiFetchSuccess = false;
 
 unsigned long lastShowTime = 0;
 const unsigned long showInterval = 1000;
@@ -83,7 +85,7 @@ void checkWiFiConnection();
 void startNtpSync();
 void checkNtpSync();
 void fetchAndParseData();
-void parseJSON(String jsonString);
+bool parseJSON(String jsonString);
 time_t parseDateTimeToTimestamp(String datetimeStr);
 long getRemainingSeconds(time_t targetTimestamp);
 void formatRemainingTime(long totalSeconds, char* buffer, size_t bufSize);
@@ -332,44 +334,72 @@ void fetchAndParseData() {
 
   WiFiClientSecure client;
   client.setInsecure();
-  client.setTimeout(5000);
+  client.setTimeout(15); // 单位：秒
   HTTPClient http;
-  http.begin(client, apiUrl);
+  http.setConnectTimeout(10000);
+  http.setTimeout(15000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.useHTTP10(true);
+
+  if (!http.begin(client, apiUrl)) {
+    Serial.println("HTTP 初始化失败");
+    apiFetchSuccess = false;
+    displayMessage("API初始化失败");
+    client.stop();
+    return;
+  }
+
+  http.addHeader("Accept", "application/json");
+  http.addHeader("Accept-Encoding", "identity");
+  http.addHeader("User-Agent", "ESP32-Countdown/1.0");
+  http.addHeader("Connection", "close");
+
   int httpCode = http.GET();
   if (httpCode == HTTP_CODE_OK) {
     String payload = http.getString();
     Serial.println("API 获取成功，解析 JSON...");
-    parseJSON(payload);
+    apiFetchSuccess = parseJSON(payload);
   } else {
-    Serial.printf("API 请求失败, HTTP %d\n", httpCode);
-    displayMessage("API获取失败", String(httpCode).c_str());
+    apiFetchSuccess = false;
+    Serial.printf("API 请求失败, HTTP %d (%s)\n", httpCode, http.errorToString(httpCode).c_str());
+    displayMessage("API获取失败", (String("HTTP ") + httpCode).c_str());
   }
   http.end();
+  client.stop();
 }
 
 time_t parseDateTimeToTimestamp(String datetimeStr) {
-  struct tm tm;
-  int year, month, day, hour, minute;
-  if (sscanf(datetimeStr.c_str(), "%d-%d-%dT%d:%d", &year, &month, &day, &hour, &minute) == 5) {
+  struct tm tm = {0};
+  tm.tm_isdst = 0;
+  int year, month, day, hour, minute, sec = 0;
+  int parsed = sscanf(datetimeStr.c_str(), "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &minute, &sec);
+  if (parsed >= 5) {
     tm.tm_year = year - 1900;
     tm.tm_mon = month - 1;
     tm.tm_mday = day;
     tm.tm_hour = hour;
     tm.tm_min = minute;
-    tm.tm_sec = 0;
+    tm.tm_sec = (parsed == 6) ? sec : 0;
     return mktime(&tm);
   }
   return 0;
 }
 
-void parseJSON(String jsonString) {
-  DynamicJsonDocument doc(2048);
+bool parseJSON(String jsonString) {
+  DynamicJsonDocument doc(4096);
   DeserializationError error = deserializeJson(doc, jsonString);
   if (error) {
     Serial.print("JSON 解析失败: ");
     Serial.println(error.c_str());
+    Serial.println(jsonString.substring(0, 120));
     displayMessage("JSON解析失败");
-    return;
+    return false;
+  }
+  if (!doc.is<JsonArray>()) {
+    Serial.print("API 返回格式错误（期望数组）: ");
+    Serial.println(jsonString.substring(0, 120));
+    displayMessage("API数据格式错误");
+    return false;
   }
   eventCount = 0;
   JsonArray array = doc.as<JsonArray>();
@@ -389,6 +419,7 @@ void parseJSON(String jsonString) {
   }
   Serial.printf("成功解析 %d 条倒计时事件\n", eventCount);
   showCountdown();  // 立即刷新屏幕
+  return true;
 }
 
 long getRemainingSeconds(time_t targetTimestamp) {
@@ -545,7 +576,8 @@ void loop() {
   // 定时刷新 API（需要 Wi-Fi 在线）
   if (wifiState == WIFI_CONNECTED && ntpEverSynced) {
     unsigned long now = millis();
-    if (now - lastAPICheck >= apiCheckInterval) {
+    unsigned long interval = apiFetchSuccess ? apiCheckInterval : apiRetryInterval;
+    if (now - lastAPICheck >= interval) {
       fetchAndParseData();
       lastAPICheck = now;
     }
